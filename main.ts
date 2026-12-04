@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,74 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 mkdirSync(out, { recursive: true });
+
+// ---- preflight: validate the entry's own files before anything is copied (written for Astral Surveyor) ----
+// The game page must fit the 1 MiB cap, and every screenshot must be a PNG or JPEG within the 256 KiB cap
+// whose long side is at most 1280 px and whose short side is at least 480 px. A failure stops the run here,
+// before anything is copied, so a bad entry never reaches /output. The report goes to stdout in name order
+// and carries no time or random value, so it cannot change what the two runs write.
+const PREFLIGHT_INDEX_MAX_BYTES = INDEX_HTML_MAX_BYTES;
+const PREFLIGHT_SHOT_MAX_BYTES = 262144;
+const PREFLIGHT_SHOT_LONG_MAX = 1280;
+const PREFLIGHT_SHOT_SHORT_MIN = 480;
+
+/** Width and height of a PNG (IHDR) or JPEG (first frame header), or null when neither. */
+function preflightImageSize(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    let off = 2;
+    while (off + 9 < buf.length) {
+      if (buf[off] !== 0xff) return null;
+      const marker = buf[off + 1];
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        off += 2;
+        continue;
+      }
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: buf.readUInt16BE(off + 7), height: buf.readUInt16BE(off + 5) };
+      }
+      const segLen = buf.readUInt16BE(off + 2);
+      if (segLen < 2) return null;
+      off += 2 + segLen;
+    }
+  }
+  return null;
+}
+
+/** One deterministic OK/FAIL line per check, in file-name order. */
+function preflightEntry(): string[] {
+  const lines: string[] = [];
+  const indexPath = join(here, 'game', 'index.html');
+  if (!existsSync(indexPath)) {
+    lines.push('preflight FAIL: game/index.html is missing');
+  } else {
+    const indexBytes = readFileSync(indexPath).length;
+    lines.push(`preflight ${indexBytes <= PREFLIGHT_INDEX_MAX_BYTES ? 'OK' : 'FAIL'}: game/index.html ${indexBytes} bytes (max ${PREFLIGHT_INDEX_MAX_BYTES})`);
+  }
+  const shotsDir = join(here, 'screenshots');
+  const shotNames = existsSync(shotsDir) ? readdirSync(shotsDir).filter((n) => !n.startsWith('.')).sort() : [];
+  lines.push(`preflight ${shotNames.length >= 3 && shotNames.length <= 4 ? 'OK' : 'FAIL'}: screenshots/ holds ${shotNames.length} files (need 3-4)`);
+  for (const name of shotNames) {
+    const buf = readFileSync(join(shotsDir, name));
+    const size = preflightImageSize(buf);
+    const dims = size === null ? 'not a PNG or JPEG' : `${size.width}x${size.height}`;
+    const ok = buf.length <= PREFLIGHT_SHOT_MAX_BYTES && size !== null
+      && Math.max(size.width, size.height) <= PREFLIGHT_SHOT_LONG_MAX
+      && Math.min(size.width, size.height) >= PREFLIGHT_SHOT_SHORT_MIN;
+    lines.push(`preflight ${ok ? 'OK' : 'FAIL'}: screenshots/${name} ${buf.length} bytes ${dims}`);
+  }
+  return lines;
+}
+
+const preflightLines = preflightEntry();
+for (const line of preflightLines) console.log(line);
+if (preflightLines.some((line) => line.includes('FAIL'))) {
+  console.error('main.ts: preflight failed; nothing was copied to /output');
+  process.exit(1);
+}
+
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
